@@ -1,0 +1,585 @@
+/**
+ * ============================================================
+ * ANALISADOR QUALIDADE DE ENERGIA — ESP32 + MCP3208
+ * ============================================================
+ * FreeRTOS — Core 0 aquisição SPI; Core 1 processamento
+ *
+ * Amostragem : 5.0 kHz por canal (CH0 = tensão, CH1 = corrente)
+ * Buffer     : Ping-Pong, 1000 amostras por canal em cada banco (12 ciclos nominais)
+ *
+ * FP verdadeiro P/S; potência ativa por média de v*i; reativa fundamental Q1.
+ * THD seletivo reutiliza os resultados da DFT.
+ * Cálculos:
+ *   - Frequencia por Zero Crossing (40 a 80 Hz, nominal)
+ *   - Vrms / Irms
+ *   - Fator de Potência
+ *   - Potência Aparente, Ativa e Reativa
+ *   - THD até 7ª harmônica (tensão e corrente) *   - THD Total via RMS verdadeiro (tensão e corrente)
+  *   - Harmônicas 1ª até 7ª* * Saída      : Serial a cada 1 s
+* ============================================================*/
+
+#include <Arduino.h>
+#include <SPI.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "esp_timer.h"
+#include <atomic>
+#include "driver/gptimer.h"      // obrigatório no Core 3.x
+#include "soc/gpio_struct.h"     // GPIO.out_w1ts / GPIO.out_w1tc
+
+// ── Comunicação Nextion (UART2) ─────────────────────────────────────────────
+#define NEXTION_RX 16
+#define NEXTION_TX 17
+#define NEXTION_BAUD 115200
+
+HardwareSerial nextion(2); 
+
+static void nextionText(const char *obj, const char *value) {
+    nextion.print(obj);
+    nextion.print(".txt=\"");
+    nextion.print(value);
+    nextion.print("\"");
+    const uint8_t endCmd[] = {0xFF, 0xFF, 0xFF};
+    nextion.write(endCmd, sizeof(endCmd));
+}
+
+static void nextionFloat(const char *obj, const char *format, float number) {
+    char value[48];
+    snprintf(value, sizeof(value), format, number);
+    nextionText(obj, value);
+}
+
+static void updateNextion(float vrms, float irms, float fp, float freq,
+                          float potap, float potat, float potre,
+                          float thd_v, float thd_v_total,
+                          float thd_i, float thd_i_total,
+                          const float *vh, const float *ih) {
+    nextionFloat("page0.tVrms", "%.2f V", vrms);
+    nextionFloat("page0.tIrms", "%.3f A", irms);
+    nextionFloat("page0.tFP", "%.4f", fp);
+    nextionFloat("page0.tFreq", "%.2f Hz", freq);
+    nextionFloat("page0.tPotAp", "%.3f VA", potap);
+    nextionFloat("page0.tPotAt", "%.3f W", potat);
+    nextionFloat("page0.tPotRe", "%.3f Var", potre);
+    nextionFloat("page0.tTHDV7", "%.2f %%", thd_v);
+    nextionFloat("page0.tTHDVT", "%.2f %%", thd_v_total);
+    nextionFloat("page0.tTHDI7", "%.2f %%", thd_i);
+    nextionFloat("page0.tTHDIT", "%.2f %%", thd_i_total);
+   for (uint8_t h = 1; h <= 7; ++h) {
+
+    char obj[32];
+
+    // Amplitude das harmonicas de tensao
+    snprintf(obj, sizeof(obj), "page1.tV%u", (unsigned)h);
+    nextionFloat(obj, "%.3f V", vh[h-1]);
+
+    // Amplitude das harmonicas de corrente
+    snprintf(obj, sizeof(obj), "page2.tI%u", (unsigned)h);
+    nextionFloat(obj, "%.3f A", ih[h-1]);
+
+    // Percentual em relacao a fundamental
+    float percV = 0.0f;
+    float percI = 0.0f;
+
+    if (vh[0] > 0.0001f) {
+        percV = (vh[h-1] / vh[0]) * 100.0f;
+    }
+
+    if (ih[0] > 0.0001f) {
+        percI = (ih[h-1] / ih[0]) * 100.0f;
+    }
+
+    // Envio do percentual de tensao ao Nextion
+    snprintf(obj, sizeof(obj), "page1.tPV%u", (unsigned)h);
+    nextionFloat(obj, "%.2f %%", percV);
+
+    // Envio do percentual de corrente ao Nextion
+    snprintf(obj, sizeof(obj), "page2.tPI%u", (unsigned)h);
+    nextionFloat(obj, "%.2f %%", percI);
+}
+}
+
+// ── Pinagem ───────────────────────────────────────────────────────────────────
+#define PIN_MOSI  23
+#define PIN_MISO  19
+#define PIN_SCLK  18
+#define PIN_CS     5
+
+// ── Parâmetros ────────────────────────────────────────────────────────────────
+#define FS_HZ       5000            // taxa de amostragem por canal (Hz)
+#define GRID_HZ     60              // frequência da rede
+#define BUF_SIZE    1000             // 12 ciclos nominais de 60 Hz
+
+// Número máximo de harmônicas calculadas
+#define MAX_HARMONIC 7
+
+// ── Calibração — ajuste conforme seu circuito ─────────────────────────────────
+#define ADC_MIDSCALE  2048.0f
+#define V_SCALE       0.25085f
+#define I_SCALE       0.0204982f
+
+// ── Ping-Pong: filas transferem a propriedade exclusiva dos bancos ──
+struct SampleBank {
+    int16_t v[BUF_SIZE];
+    int16_t i[BUF_SIZE];
+};
+static SampleBank banks[2];
+static QueueHandle_t freeBanks, readyBanks;
+static TaskHandle_t acquisitionHandle = nullptr;
+static std::atomic<uint32_t> missedTicks{0};
+static std::atomic<uint32_t> discardedWindows{0};
+static std::atomic<uint32_t> noBankSamples{0};
+static std::atomic<uint32_t> timingFaults{0};
+static constexpr int64_t PERIOD_US = 1000000 / FS_HZ;
+static constexpr int64_t JITTER_LIMIT_US = 50; // tolerância inicial de diagnóstico
+static_assert(1000000 % FS_HZ == 0, "Timer requer ticks inteiros");
+
+// ── Máscara do pino CS ────────────────────────────────────────────────────────
+static uint32_t cs_mask;
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Leitura MCP3208 — single-ended, canal 0–7
+// ─────────────────────────────────────────────────────────────────────────────
+static inline int16_t mcp3208_read(uint8_t ch) {
+
+    GPIO.out_w1tc = cs_mask;                        // CS LOW
+
+    SPI.transfer(0x06 | (ch >> 2));                 // start + SGL + D2
+    uint8_t b1 = SPI.transfer((ch & 0x03) << 6);    // D1 D0
+    uint8_t b2 = SPI.transfer(0x00);                // clock out dos 8 bits LSB
+
+    GPIO.out_w1ts = cs_mask;                        // CS HIGH
+
+    return (int16_t)(((b1 & 0x0F) << 8) | b2);
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ISR do timer — dispara a cada 200 µs = 5000 Hz
+// ─────────────────────────────────────────────────────────────────────────────
+static bool IRAM_ATTR timer_isr(
+    gptimer_handle_t timer,
+    const gptimer_alarm_event_data_t *edata,
+    void *user_ctx
+) {
+
+    BaseType_t wake = pdFALSE;
+    vTaskNotifyGiveFromISR(acquisitionHandle, &wake);
+    return wake == pdTRUE;
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RMS TOTAL (Fundamental + todas as harmônicas)
+// ─────────────────────────────────────────────────────────────────────────────
+// Frequencia: cruzamentos ascendentes com interpolacao linear.
+// Retorna 0 quando nao ha sinal suficiente ou periodo plausivel.
+static float calc_frequency(const int16_t *buf) {
+    float offset = 0.0f;
+    int16_t lo = 4095, hi = 0;
+    for (uint16_t k = 0; k < BUF_SIZE; ++k) {
+        offset += buf[k];
+        if (buf[k] < lo) lo = buf[k];
+        if (buf[k] > hi) hi = buf[k];
+    }
+    offset /= BUF_SIZE;
+    if (hi - lo < 20) return 0.0f; // limiar inicial: 20 counts pico a pico
+    const float hysteresis = fmaxf(3.0f, 0.02f * (hi - lo));
+    bool armed = false;
+    float first = 0.0f, last = 0.0f;
+    uint16_t count = 0;
+    for (uint16_t k = 1; k < BUF_SIZE; ++k) {
+        float y1 = buf[k-1] - offset;
+        float y2 = buf[k] - offset;
+        if (y1 <= -hysteresis) armed = true;
+        if (armed && y1 < 0.0f && y2 >= 0.0f) {
+            armed = false;
+            float cross = (k-1) - y1 / (y2-y1);
+            if (count && cross-last < FS_HZ / 80.0f) continue;
+            if (count && cross-last > FS_HZ / 40.0f) {
+                count = 0; // reinicia sequencia apos intervalo invalido
+            }
+            if (!count) first = cross;
+            last = cross;
+            ++count;
+        }
+    }
+    if (count < 3 || last <= first) return 0.0f;
+    return FS_HZ * (count-1) / (last-first);
+}
+
+static float calc_rms(const int16_t *buf, float scale) {
+
+    float acc = 0.0f;
+
+    for (uint16_t k = 0; k < BUF_SIZE; k++) {
+
+        float s = ((float)buf[k] - ADC_MIDSCALE) * scale;
+
+        acc += s * s;
+    }
+
+    return sqrtf(acc / BUF_SIZE);
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RMS DE UMA HARMÔNICA ESPECÍFICA (1ª até 7ª)
+// ─────────────────────────────────────────────────────────────────────────────
+static float calc_harmonic_rms(
+    const int16_t *buf,
+    float scale,
+    uint8_t harmonic
+) {
+
+    float sum_cos = 0.0f;
+    float sum_sin = 0.0f;
+
+    float freq = GRID_HZ * harmonic;
+
+    float w = 2.0f * M_PI * freq / FS_HZ;
+
+    for (uint16_t k = 0; k < BUF_SIZE; k++) {
+
+        float sample = (float)buf[k] - ADC_MIDSCALE;
+
+        float angle = w * k;
+
+        sum_cos += sample * cosf(angle);
+        sum_sin += sample * sinf(angle);
+    }
+
+    float magnitude = sqrtf(
+        (sum_cos * sum_cos) +
+        (sum_sin * sum_sin)
+    );
+
+    float rms_adc = (sqrtf(2.0f) * magnitude) / BUF_SIZE;
+
+    return rms_adc * scale;
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// THD ATÉ A 7ª HARMÔNICA (Soma espectral seletiva: 2ª até 7ª)
+// ─────────────────────────────────────────────────────────────────────────────
+static float calc_thd(
+    const int16_t *buf,
+    float scale
+) {
+
+    float fundamental = calc_harmonic_rms(buf, scale, 1);
+
+    if (fundamental < 0.0001f) {
+        return 0.0f;
+    }
+
+    float harmonic_sum = 0.0f;
+
+    for (uint8_t h = 2; h <= MAX_HARMONIC; h++) {
+
+        float harmonic_rms = calc_harmonic_rms(
+            buf,
+            scale,
+            h
+        );
+
+        harmonic_sum += harmonic_rms * harmonic_rms;
+    }
+
+    return (sqrtf(harmonic_sum) / fundamental) * 100.0f;
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// THD TOTAL VIA RMS VERDADEIRO (Inclui todo o conteúdo harmônico do sinal)
+//
+// THD_Total = sqrt(RMS_total² - Fundamental²) / Fundamental × 100
+// ─────────────────────────────────────────────────────────────────────────────
+static float calc_thd_total(float rms_total, float fundamental) {
+
+    if (fundamental < 0.0001f) {
+        return 0.0f;
+    }
+
+    float harmonic_power = (rms_total * rms_total) - (fundamental * fundamental);
+
+    // Proteção contra ruído numérico quando o sinal é senoidal puro
+    if (harmonic_power <= 0.0f) {
+        return 0.0f;
+    }
+
+    return (sqrtf(harmonic_power) / fundamental) * 100.0f;
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Defasagem fundamental via correlação com 60 Hz
+// ─────────────────────────────────────────────────────────────────────────────
+static float calc_fundamental_phase(
+    const int16_t *bv,
+    const int16_t *bi
+) {
+
+    float vcos = 0.0f;
+    float vsin = 0.0f;
+
+    float icos = 0.0f;
+    float isin = 0.0f;
+
+    const float w =
+        2.0f * M_PI * GRID_HZ / FS_HZ;
+
+    for (uint16_t k = 0; k < BUF_SIZE; k++) {
+
+        float c = cosf(w * k);
+        float s = sinf(w * k);
+
+        float vk = (float)bv[k] - ADC_MIDSCALE;
+        float ik = (float)bi[k] - ADC_MIDSCALE;
+
+        vcos += vk * c;
+        vsin += vk * s;
+
+        icos += ik * c;
+        isin += ik * s;
+    }
+
+    float angle_v = atan2f(vsin, vcos);
+    float angle_i = atan2f(isin, icos);
+
+    // A projeção com seno positivo inverte a fase convencional da DFT.
+    // Corrente atrasada: phi positivo (carga indutiva).
+    return angle_i - angle_v;
+}
+
+
+// Potência ativa: média das potências instantâneas (W).
+// Usa o mesmo offset e calibração das funções RMS.
+// CH0 e CH1 são sequenciais: atraso entre canais ainda não compensado.
+static float calc_active_power(const int16_t *bv, const int16_t *bi) {
+    float acc = 0.0f;
+    for (uint16_t k = 0; k < BUF_SIZE; ++k) {
+        float v = ((float)bv[k] - ADC_MIDSCALE) * V_SCALE;
+        float i = ((float)bi[k] - ADC_MIDSCALE) * I_SCALE;
+        acc += v * i;
+    }
+    return acc / BUF_SIZE;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// setup()
+// ─────────────────────────────────────────────────────────────────────────────
+// Core 0: inicializa SPI e GPTimer neste núcleo e realiza toda aquisição.
+static void taskAquisicao(void *arg) {
+    acquisitionHandle = xTaskGetCurrentTaskHandle();
+    // Configura CS
+    cs_mask = (1UL << PIN_CS);
+    pinMode(PIN_CS, OUTPUT);
+    GPIO.out_w1ts = cs_mask;    // CS HIGH (inativo)
+
+    // Inicia SPI
+    SPI.begin(
+        PIN_SCLK,
+        PIN_MISO,
+        PIN_MOSI,
+        -1   // pino CS controlado manualmente
+    );
+
+    SPI.beginTransaction(
+        SPISettings(
+            1000000,
+            MSBFIRST,
+            SPI_MODE0
+        )
+    );
+
+    // Configura timer IDF
+    gptimer_handle_t timer = NULL;
+
+    gptimer_config_t cfg = {
+        .clk_src       = GPTIMER_CLK_SRC_DEFAULT,
+        .direction     = GPTIMER_COUNT_UP,
+        .resolution_hz = 1000000   // 1 µs por tick
+    };
+
+    ESP_ERROR_CHECK(
+        gptimer_new_timer(&cfg, &timer)
+    );
+
+    // 200 µs = 5000 Hz
+    gptimer_alarm_config_t alarm = {
+        .alarm_count = PERIOD_US,    //alarme a cada 200 ticks , ou seja 200*1uS
+        .reload_count = 0,
+        .flags = {
+            .auto_reload_on_alarm = true
+        }
+    };
+
+    ESP_ERROR_CHECK(
+        gptimer_set_alarm_action(
+            timer,
+            &alarm
+        )
+    );
+
+    // Callback da ISR
+    gptimer_event_callbacks_t cbs = {
+        .on_alarm = timer_isr
+    };
+
+    ESP_ERROR_CHECK(
+        gptimer_register_event_callbacks(
+            timer,
+            &cbs,
+            NULL
+        )
+    );
+
+    ESP_ERROR_CHECK(gptimer_enable(timer));
+    ESP_ERROR_CHECK(gptimer_start(timer));
+
+
+    uint8_t bank = 0;
+    bool ownsBank = false;
+    uint16_t pos = 0;
+    int64_t previousStart = 0;
+    for (;;) {
+        uint32_t events = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        int64_t start = esp_timer_get_time();
+        bool badTiming = previousStart != 0 &&
+            (start - previousStart < PERIOD_US - JITTER_LIMIT_US ||
+             start - previousStart > PERIOD_US + JITTER_LIMIT_US);
+        previousStart = start;
+        if (events > 1) missedTicks.fetch_add(events - 1, std::memory_order_relaxed);
+        if (badTiming) timingFaults.fetch_add(1, std::memory_order_relaxed);
+        if (events > 1 || badTiming) {
+            if (pos != 0) discardedWindows.fetch_add(1, std::memory_order_relaxed);
+            pos = 0; // não juntar amostras separadas por uma lacuna
+        }
+        if (!ownsBank) {
+            if (xQueueReceive(freeBanks, &bank, 0) != pdTRUE) {
+                noBankSamples.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            ownsBank = true;
+        }
+        banks[bank].v[pos] = mcp3208_read(0);
+        banks[bank].i[pos] = mcp3208_read(1);
+        if (++pos == BUF_SIZE) {
+            // A fila tem capacidade para ambos os bancos; nunca sobrescrever.
+            if (xQueueSend(readyBanks, &bank, 0) != pdTRUE) {
+                discardedWindows.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                ownsBank = false;
+            }
+            pos = 0;
+        }
+    }
+}
+
+// Core 1: processa somente bancos completos, com saída a cada 1 segundo.
+static void taskProcessamento(void *arg) {
+    uint32_t last_print = millis() - 1000U;
+    for (;;) {
+        uint8_t bank;
+        if (xQueueReceive(readyBanks, &bank, portMAX_DELAY) != pdTRUE) continue;
+        if (millis() - last_print < 1000U) {
+            xQueueSend(freeBanks, &bank, portMAX_DELAY);
+            continue; // janela íntegra, não utilizada nesta atualização
+        }
+        last_print = millis();
+        const int16_t *buf_v = banks[bank].v;
+        const int16_t *buf_i = banks[bank].i;
+        // RMS TOTAL
+        float vrms = calc_rms(buf_v, V_SCALE);
+        float irms = calc_rms(buf_i, I_SCALE);
+        float freq = calc_frequency(buf_v);
+
+        // FUNDAMENTAL
+        float v1 = calc_harmonic_rms(buf_v, V_SCALE, 1);
+        float i1 = calc_harmonic_rms(buf_i, I_SCALE, 1);
+
+        // HARMÔNICAS (2ª até 7ª)
+        float v2 = calc_harmonic_rms(buf_v, V_SCALE, 2);
+        float v3 = calc_harmonic_rms(buf_v, V_SCALE, 3);
+        float v4 = calc_harmonic_rms(buf_v, V_SCALE, 4);
+        float v5 = calc_harmonic_rms(buf_v, V_SCALE, 5);
+        float v6 = calc_harmonic_rms(buf_v, V_SCALE, 6);
+        float v7 = calc_harmonic_rms(buf_v, V_SCALE, 7);
+
+        float i2 = calc_harmonic_rms(buf_i, I_SCALE, 2);
+        float i3 = calc_harmonic_rms(buf_i, I_SCALE, 3);
+        float i4 = calc_harmonic_rms(buf_i, I_SCALE, 4);
+        float i5 = calc_harmonic_rms(buf_i, I_SCALE, 5);
+        float i6 = calc_harmonic_rms(buf_i, I_SCALE, 6);
+        float i7 = calc_harmonic_rms(buf_i, I_SCALE, 7);
+
+        // THD ATÉ 7ª HARMÔNICA
+        float thd_v = v1 < 0.0001f ? 0.0f : 100.0f * sqrtf(
+            v2*v2 + v3*v3 + v4*v4 + v5*v5 + v6*v6 + v7*v7) / v1;
+        float thd_i = i1 < 0.0001f ? 0.0f : 100.0f * sqrtf(
+            i2*i2 + i3*i3 + i4*i4 + i5*i5 + i6*i6 + i7*i7) / i1;
+
+        // THD TOTAL (VIA RMS VERDADEIRO)
+        float thd_v_total = calc_thd_total(vrms, v1);
+        float thd_i_total = calc_thd_total(irms, i1);
+
+        // POTÊNCIAS E FATOR DE POTÊNCIA VERDADEIRO
+        float potap = vrms * irms;
+        float potat = calc_active_power(buf_v, buf_i);
+        float fp = potap > 0.0001f ? potat / potap : 0.0f;
+        // Limita apenas pequenos excessos numéricos.
+        fp = fmaxf(-1.0f, fminf(1.0f, fp));
+
+        // Potência reativa fundamental: positiva indutiva, negativa capacitiva.
+        float phi1 = calc_fundamental_phase(buf_v, buf_i);
+        float potre = v1 * i1 * sinf(phi1);
+
+        // MÁXIMO E MÍNIMO DO ADC
+        int16_t adc_max = 0;
+        int16_t adc_min = 4095;
+
+        for (uint16_t k = 0; k < BUF_SIZE; k++) {
+
+            if (buf_i[k] > adc_max)
+                adc_max = buf_i[k];
+
+            if (buf_i[k] < adc_min)
+                adc_min = buf_i[k];
+        }
+
+        // Libera o banco antes de qualquer transmissão UART.
+        xQueueSend(freeBanks, &bank, portMAX_DELAY);
+
+        // Atualiza todas as 25 grandezas solicitadas no Nextion.
+        const float vh[7] = {v1,v2,v3,v4,v5,v6,v7};
+        const float ih[7] = {i1,i2,i3,i4,i5,i6,i7};
+        updateNextion(vrms, irms, fp, freq, potap, potat, potre,
+                      thd_v, thd_v_total, thd_i, thd_i_total, vh, ih);
+
+      
+}
+
+void setup() {
+    Serial.begin(115200);
+    nextion.begin(NEXTION_BAUD, SERIAL_8N1, NEXTION_RX, NEXTION_TX);
+    delay(200);
+    freeBanks = xQueueCreate(2, sizeof(uint8_t));
+    readyBanks = xQueueCreate(2, sizeof(uint8_t));
+    if (!freeBanks || !readyBanks) abort();
+    for (uint8_t bank = 0; bank < 2; ++bank) {
+        if (xQueueSend(freeBanks, &bank, 0) != pdTRUE) abort();
+    }
+    Serial.println("5 kHz/canal | Ping-Pong | 1000 amostras | 12 ciclos nominais");
+    if (xTaskCreatePinnedToCore(taskProcessamento, "Processamento", 8192,
+                               nullptr, 2, nullptr, 1) != pdPASS) abort();
+    if (xTaskCreatePinnedToCore(taskAquisicao, "Aquisicao", 4096,
+                               nullptr, 5, nullptr, 0) != pdPASS) abort();
+}
+
+void loop() {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}
